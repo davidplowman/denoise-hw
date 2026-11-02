@@ -29,6 +29,15 @@ All three are computed after averaging the differences over
 --flicker-scale x --flicker-scale raw pixels (same-colour samples), which
 suppresses pixel-level noise and measures the more visible blobby shimmer.
 
+With --pan DX,DY, synthetic camera motion is added: each frame is cropped
+through a window that moves DX, DY raw pixels per frame (even integers, so
+the Bayer phase is kept and no resampling is needed), before noise is
+synthesised, so the content appears to move by -DX, -DY per frame. On a
+static clip this gives a pure pan at a known speed. The window is as large
+as the frame allows for the whole run (--frames limits the run length, and so
+allows larger windows or speeds). With --change-threshold, the summary then
+also reports the flicker and mean alpha over just the changed regions.
+
 For models with a blended output or hidden state, --save-alpha and
 --save-state write the per-frame alpha and state maps as greyscale PNGs
 (0..1 -> 0..255, nearest-upscaled to full resolution), and print their means.
@@ -76,6 +85,33 @@ def _unpack(x: torch.Tensor, white_level: float, shape: tuple[int, int]) -> np.n
     return np.clip(result, 0, white_level).astype(np.uint16)
 
 
+def _pan_windows(shape: tuple[int, int], n: int, dx: int, dy: int) -> list[tuple[slice, slice]]:
+    """Crop windows for n frames of a (H, W) raw frame, moving (dx, dy) raw
+    pixels per frame. The window size is a multiple of 4 (for packing) and
+    the origins are even (dx, dy are), so the Bayer phase is kept."""
+    h = (shape[0] - abs(dy) * (n - 1)) // 4 * 4
+    w = (shape[1] - abs(dx) * (n - 1)) // 4 * 4
+    if h < 64 or w < 64:
+        raise ValueError(f"pan ({dx}, {dy}) over {n} frames leaves a {h}x{w} window; "
+                         "use a slower pan or fewer --frames")
+    y0 = 0 if dy >= 0 else -dy * (n - 1)
+    x0 = 0 if dx >= 0 else -dx * (n - 1)
+    return [(slice(y0 + dy * t, y0 + dy * t + h), slice(x0 + dx * t, x0 + dx * t + w))
+            for t in range(n)]
+
+
+def _to_rgb(dng: DNG, bayer: np.ndarray, **kwargs) -> np.ndarray:
+    """dng.to_rgb() for a Bayer array that may be a crop of the frame. rawpy
+    needs a full-size frame, so a crop is reflect-padded (which keeps the
+    Bayer phase, as the crop's size is even) and the result cropped back."""
+    h, w = bayer.shape
+    if (h, w) == dng.bayer.shape:
+        return dng.to_rgb(bayer=bayer, **kwargs)
+    H, W = dng.bayer.shape
+    full = np.pad(bayer, ((0, H - h), (0, W - w)), mode="reflect")
+    return dng.to_rgb(bayer=full, **kwargs)[:h, :w]
+
+
 def _save_png(rgb: np.ndarray, path: Path) -> None:
     cv2.imwrite(str(path), rgb[..., ::-1])  # RGB -> BGR for cv2
     print(f"  {path}")
@@ -115,9 +151,10 @@ def _quantize_still(still_model: torch.nn.Module, x: torch.Tensor, dng_paths: li
         n = min(args.still_calib_count, len(dng_paths))
         picks = [dng_paths[i * len(dng_paths) // n] for i in range(n)]
         calib = []
+        h, w = 4 * x.shape[2], 4 * x.shape[3]  # as x, if --pan crops the frames
         for dp in picks:
             dng = DNG(str(dp), sensor_name=_SENSOR_NAME)
-            pixel = (dng.bayer.astype(np.float32) - dng.black_level
+            pixel = (dng.bayer[:h, :w].astype(np.float32) - dng.black_level
                      + synthetic_noise.black_level(args.gain))
             noisy = synthetic_noise.add_noise(pixel, args.gain, rng, defects).astype(np.uint16)
             calib.append(_pack(noisy, dng.white_level))
@@ -146,6 +183,11 @@ def main() -> None:
                               "(default: %(default)s)")
     parser.add_argument("--output", default="output_temporal", metavar="DIR")
     parser.add_argument("--offset", type=int, default=0)
+    parser.add_argument("--frames", type=int, default=None, metavar="N",
+                         help="process at most N frames (default: all from --offset)")
+    parser.add_argument("--pan", default=None, metavar="DX,DY",
+                         help="synthetic camera motion: crop each frame through a window "
+                              "moving DX, DY raw pixels per frame (even integers)")
     parser.add_argument("--gain", type=float, required=True)
     parser.add_argument("--dataset", default="/opt/datasets/IMX662_temporal", metavar="ROOT")
     parser.add_argument("--seed", type=int, default=None,
@@ -172,6 +214,14 @@ def main() -> None:
         parser.error("--flicker-scale must be 1 or an even number")
     if args.still_int8 and not args.still_checkpoint:
         parser.error("--still-int8 needs --still-checkpoint")
+    pan = None
+    if args.pan is not None:
+        try:
+            pan = tuple(int(v) for v in args.pan.split(","))
+        except ValueError:
+            pan = ()
+        if len(pan) != 2 or pan[0] % 2 or pan[1] % 2:
+            parser.error("--pan must be DX,DY, two even integers")
     k = args.flicker_scale
 
     clip_dir = Path(args.dataset) / args.clip
@@ -179,10 +229,22 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
 
     dng_paths = frame_paths(clip_dir)[args.offset:]
+    if args.frames is not None:
+        dng_paths = dng_paths[:args.frames]
     if not dng_paths:
         parser.error(f"no frames found in {clip_dir} from offset {args.offset}")
 
     print(f"Clip:   {clip_dir}  ({len(dng_paths)} frames from offset {args.offset})")
+    windows = None
+    if pan is not None:
+        shape = DNG(str(dng_paths[0]), sensor_name=_SENSOR_NAME).bayer.shape
+        try:
+            windows = _pan_windows(shape, len(dng_paths), *pan)
+        except ValueError as e:
+            parser.error(str(e))
+        wy, wx = windows[0]
+        print(f"Pan:    {pan[0]}, {pan[1]} raw px/frame, "
+              f"{wy.stop - wy.start}x{wx.stop - wx.start} window")
     print(f"Output: {out}")
 
     model = _load_model(args.checkpoint)
@@ -215,6 +277,10 @@ def main() -> None:
     # flicker[output] = per-frame (consistency term, mean |pred_t - pred_{t-1}|)
     flicker: dict[str, list[tuple[float, float]]] = {}
     gt_deltas: list[float] = []  # per-frame mean |gt_t - gt_{t-1}|
+    # changed_flicker[output] = [flicker term sum, sample count], pooled over
+    # the changed regions (at flicker resolution) of all frames
+    changed_flicker: dict[str, list[float]] = {}
+    changed_alpha = [0.0, 0]  # [alpha sum, count] over the changed regions
 
     def score(name: str, ref_name: str, ref_rgb: np.ndarray, rgb: np.ndarray,
               mask: np.ndarray | None, flick: float | None) -> None:
@@ -248,15 +314,17 @@ def main() -> None:
         cv2.imwrite(str(path), np.round(np.clip(img, 0, 1) * 255).astype(np.uint8))
         print(f"  {path}")
 
-    for dp in dng_paths:
+    for t, dp in enumerate(dng_paths):
         num = dp.stem  # "00", "01", ...
         gt_dng = DNG(str(dp), sensor_name=_SENSOR_NAME)
+        gt_bayer = gt_dng.bayer if windows is None else gt_dng.bayer[windows[t]]
 
         if defects is None:
-            # seeded too, so runs with the same --seed see identical noise
-            defects = synthetic_noise.make_defect_map(shape=gt_dng.bayer.shape, seed=args.seed)
+            # seeded too, so runs with the same --seed see identical noise;
+            # with --pan, fixed to the (virtual) sensor, i.e. the window
+            defects = synthetic_noise.make_defect_map(shape=gt_bayer.shape, seed=args.seed)
 
-        signal = gt_dng.bayer.astype(np.float32) - gt_dng.black_level
+        signal = gt_bayer.astype(np.float32) - gt_dng.black_level
         target_black = synthetic_noise.black_level(args.gain)
         pixel = signal + target_black
         noisy_bayer = synthetic_noise.add_noise(pixel, args.gain, rng, defects).astype(np.uint16)
@@ -279,7 +347,7 @@ def main() -> None:
             for c in range(state.shape[1]):
                 save_map(state[0, c], out / f"{num}_state{c}.png")
 
-        pred_bayer = _unpack(pred, gt_dng.white_level, gt_dng.bayer.shape)
+        pred_bayer = _unpack(pred, gt_dng.white_level, gt_bayer.shape)
 
         # noisy_bayer is anchored to the *target gain's* black level, not
         # gt_dng's own captured black level -- subtract it ourselves and
@@ -287,9 +355,9 @@ def main() -> None:
         # uses for its own post-processed outputs).
         noisy_signal = np.clip(noisy_bayer.astype(np.float32) - target_black, 0, None).astype(np.uint16)
 
-        gt_rgb    = gt_dng.to_rgb(output_bps=16)
-        noisy_rgb = gt_dng.to_rgb(bayer=noisy_signal, subtract_black_level=False, output_bps=16)
-        pred_rgb  = gt_dng.to_rgb(bayer=pred_bayer, output_bps=16)
+        gt_rgb    = _to_rgb(gt_dng, gt_bayer, output_bps=16)
+        noisy_rgb = _to_rgb(gt_dng, noisy_signal, subtract_black_level=False, output_bps=16)
+        pred_rgb  = _to_rgb(gt_dng, pred_bayer, output_bps=16)
 
         # GT in the training loss's WB/gamma packed space, for the
         # changed-region mask and the flicker measure
@@ -298,16 +366,22 @@ def main() -> None:
             g4 = torch.tensor([gt_dng.wb_gains[cidx[gt_dng.bayer_pattern[k]]] for k in range(4)],
                               dtype=torch.float32)
             channel_gains = g4.repeat_interleave(4).unsqueeze(0)
-        gt_wb = _to_wb(_pack(gt_dng.bayer, gt_dng.white_level), channel_gains)
+        gt_wb = _to_wb(_pack(gt_bayer, gt_dng.white_level), channel_gains)
         gt_delta = None if prev_gt_wb is None else gt_wb - prev_gt_wb
         if gt_delta is not None:
             gt_deltas.append(_smooth(gt_delta, k).abs().mean().item())
 
         mask = None
+        mask_k = None  # the changed-region mask at flicker resolution
         if args.change_threshold is not None:
             if gt_delta is not None:
-                diff = gt_delta.abs().amax(dim=1)[0].numpy()  # (H/4, W/4)
-                mask = np.repeat(np.repeat(diff > args.change_threshold, 4, axis=0), 4, axis=1)
+                changed_packed = gt_delta.abs().amax(dim=1)[0] > args.change_threshold  # (H/4, W/4)
+                mask = np.repeat(np.repeat(changed_packed.numpy(), 4, axis=0), 4, axis=1)
+                mask_k = mask[::k, ::k] if k > 1 else changed_packed.numpy()
+                if "alpha" in aux:
+                    a = aux["alpha"][0, 0][changed_packed]
+                    changed_alpha[0] += a.sum().item()
+                    changed_alpha[1] += a.numel()
                 assert mask.shape == gt_rgb.shape[:2], \
                     f"mask {mask.shape} doesn't match RGB {gt_rgb.shape[:2]}"
                 changed_pixels[0] += int(mask.sum())
@@ -326,15 +400,15 @@ def main() -> None:
         if still_model is not None:
             with torch.no_grad():
                 still_pred = still_model(x)
-            still_bayer = _unpack(still_pred, gt_dng.white_level, gt_dng.bayer.shape)
-            still_rgb = gt_dng.to_rgb(bayer=still_bayer, output_bps=16)
+            still_bayer = _unpack(still_pred, gt_dng.white_level, gt_bayer.shape)
+            still_rgb = _to_rgb(gt_dng, still_bayer, output_bps=16)
             _save_png(still_rgb, out / f"{num}_still.png")
             outputs.append(("still", still_rgb, still_pred))
         if still_int8 is not None:
             with torch.no_grad():
                 still_pred = x + still_int8(x)  # skip add in float, as on the device
-            still_bayer = _unpack(still_pred, gt_dng.white_level, gt_dng.bayer.shape)
-            still_rgb = gt_dng.to_rgb(bayer=still_bayer, output_bps=16)
+            still_bayer = _unpack(still_pred, gt_dng.white_level, gt_bayer.shape)
+            still_rgb = _to_rgb(gt_dng, still_bayer, output_bps=16)
             _save_png(still_rgb, out / f"{num}_still_int8.png")
             outputs.append(("still_int8", still_rgb, still_pred))
 
@@ -343,8 +417,14 @@ def main() -> None:
             flick = None
             if gt_delta is not None:
                 pred_delta = _smooth(pred_wb - prev_pred_wb[name], k)
-                flick = (pred_delta - _smooth(gt_delta, k)).abs().mean().item()
+                flick_map = (pred_delta - _smooth(gt_delta, k)).abs()[0]  # (C, h, w)
+                flick = flick_map.mean().item()
                 flicker.setdefault(name, []).append((flick, pred_delta.abs().mean().item()))
+                if mask_k is not None:
+                    acc = changed_flicker.setdefault(name, [0.0, 0])
+                    sel = flick_map[:, torch.from_numpy(mask_k)]
+                    acc[0] += sel.sum().item()
+                    acc[1] += sel.numel()
             prev_pred_wb[name] = pred_wb
             score(name, "gt", gt_rgb, rgb, mask, flick)
 
@@ -376,11 +456,23 @@ def main() -> None:
             print(f"  |pred_t - pred_t-1| {d:.5f}  flicker@{k} {f:.5f}  ({name})")
             summary.setdefault(name, {})["flicker"] = float(f)
 
+    if changed_flicker or changed_alpha[1]:
+        print(f"\nChanged regions only (threshold {args.change_threshold}):")
+        if changed_alpha[1]:
+            a = changed_alpha[0] / changed_alpha[1]
+            print(f"  mean alpha {a:.4f}  (temporal)")
+            summary.setdefault("temporal", {})["changed_alpha"] = a
+        for name, (s, n) in changed_flicker.items():
+            if n:
+                print(f"  flicker@{k} {s / n:.5f}  ({name})")
+                summary.setdefault(name, {})["changed_flicker"] = s / n
+
     if args.summary_json is not None:
         args.summary_json.parent.mkdir(parents=True, exist_ok=True)
         args.summary_json.write_text(json.dumps(
             {"clip": args.clip, "checkpoint": args.checkpoint, "gain": args.gain,
-             "frames": len(dng_paths), "outputs": summary}, indent=2))
+             "frames": len(dng_paths), "pan": list(pan) if pan else None,
+             "outputs": summary}, indent=2))
 
 if __name__ == "__main__":
     main()

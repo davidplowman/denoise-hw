@@ -91,6 +91,18 @@ class TemporalPatchDataset:
     from a log-spaced grid over [gain_min, gain_max] (one grid point per
     item, assigned in a seeded random order), so the set covers the gain
     range evenly and is identical across epochs and runs.
+
+    With motion_prob > 0, each draw is, with that probability, given extra
+    motion (applied to the GT before the noise is synthesised, so the noise
+    itself is unaffected). Its frames are taken every k-th frame, k drawn from
+    1..temporal_stride_max (as far as the clip allows; this replaces the
+    window start above), in reverse order half the time. And the tile is
+    cropped through a window that pans at a speed drawn uniformly from
+    [0, max_pan] raw pixels per frame in a random direction, plus independent
+    per-frame jitter of up to +-pan_jitter pixels in each axis. Window
+    positions are rounded to even pixels, so the Bayer phase is kept and
+    nothing is resampled; the trajectory is centred on the tile and moved
+    only as needed to keep it inside the frame.
     """
 
     def __init__(
@@ -105,7 +117,15 @@ class TemporalPatchDataset:
         gain_max: float = 400.0,
         window_stride: int = 0,
         fixed_seed: int | None = None,
+        motion_prob: float = 0.0,
+        max_pan: float = 0.0,
+        pan_jitter: float = 0.0,
+        temporal_stride_max: int = 1,
     ) -> None:
+        self._motion_prob = motion_prob
+        self._max_pan = max_pan
+        self._pan_jitter = pan_jitter
+        self._temporal_stride_max = temporal_stride_max
         self._records = records
         self._clips = clips
         self._patch_size = patch_size
@@ -142,6 +162,36 @@ class TemporalPatchDataset:
     def __len__(self) -> int:
         return len(self._items)
 
+    def _motion(self, rng: np.random.Generator, top_left: tuple[int, int],
+                shape: tuple[int, int], num_frames: int) -> tuple[list[int], np.ndarray]:
+        """A motion-augmented draw's frame indices and (T, 2) per-frame tile
+        top-left positions (see the class docstring)."""
+        T = self._seq_len
+        p = self._patch_size
+
+        k_max = max(1, min(self._temporal_stride_max, (num_frames - 1) // max(T - 1, 1)))
+        k = int(rng.integers(1, k_max + 1))
+        first = int(rng.integers(0, num_frames - (T - 1) * k))
+        times = [first + k * t for t in range(T)]
+        if rng.random() < 0.5:
+            times.reverse()
+
+        speed = rng.uniform(0.0, self._max_pan)
+        angle = rng.uniform(0.0, 2 * math.pi)
+        d = np.outer(np.arange(T), [speed * math.sin(angle), speed * math.cos(angle)])
+        if self._pan_jitter > 0:
+            d += rng.uniform(-self._pan_jitter, self._pan_jitter, size=(T, 2))
+        d -= d.mean(axis=0)  # centre the trajectory on the tile
+        d = 2 * np.round(d / 2).astype(np.int64)
+
+        # move the trajectory only as far as needed to keep it in the frame
+        lo = -d.min(axis=0)
+        hi = np.array(shape) - p - d.max(axis=0)
+        assert (lo <= hi).all(), \
+            f"pan trajectory spans {d.max(axis=0) - d.min(axis=0)} px, too far for a " \
+            f"{p} px tile in a {shape} frame; reduce max_pan or pan_jitter"
+        return times, np.clip(np.array(top_left), lo, hi) + d
+
     def __getitem__(self, idx: int) -> dict:
         rec_idx, start = self._items[idx]
         rec = self._records[rec_idx]
@@ -171,14 +221,21 @@ class TemporalPatchDataset:
         brighten = (self._gain_aug_prob > 0 and rng.random() < self._gain_aug_prob)
         brighten_g = np.float32(rng.uniform(1.0, self._gain_aug_max)) if brighten else None
 
+        times = [offset + t for t in range(T)]
+        positions = np.tile([r0, c0], (T, 1))
+        # no draw at all when off, so unaugmented datasets' RNG streams are unchanged
+        if self._motion_prob > 0 and rng.random() < self._motion_prob:
+            times, positions = self._motion(rng, rec.top_left, clip.frames[0].shape, num_frames)
+
         wl = clip.white_level
         gt_frames = []
         noisy_frames = []
         for t in range(T):
-            frame = clip.frames[offset + t]
-            bl = clip.black_levels[offset + t]
+            frame = clip.frames[times[t]]
+            bl = clip.black_levels[times[t]]
+            r, c = positions[t]
 
-            gt_tile = frame[r0:r0 + p, c0:c0 + p].astype(np.float32)
+            gt_tile = frame[r:r + p, c:c + p].astype(np.float32)
             if brighten:
                 gt_tile = np.clip((gt_tile - bl) * brighten_g + bl, 0.0, wl).astype(np.float32)
 
@@ -221,6 +278,10 @@ def load_datasets(
     gain_max: float = 400.0,
     window_stride: int = 0,
     val_seed: int | None = 0,
+    motion_prob: float = 0.0,
+    max_pan: float = 0.0,
+    pan_jitter: float = 0.0,
+    temporal_stride_max: int = 1,
 ) -> tuple[TemporalPatchDataset, TemporalPatchDataset]:
     """Load train and validation sequence datasets from a clip directory.
 
@@ -245,6 +306,9 @@ def load_datasets(
             epoch, in every worker and every run) with evenly log-spaced
             gains; see TemporalPatchDataset's fixed_seed. None draws fresh
             random validation sequences on every call, like training.
+        motion_prob/max_pan/pan_jitter/temporal_stride_max: Motion
+            augmentation (see TemporalPatchDataset), applied to the training
+            split only, so validation stays comparable across runs.
 
     Returns:
         (train_ds, val_ds) as TemporalPatchDataset instances.
@@ -305,6 +369,8 @@ def load_datasets(
         train_records, clips, patch_size, seq_len,
         gain_aug_prob=gain_aug_prob, gain_aug_max=gain_aug_max,
         gain_min=gain_min, gain_max=gain_max, window_stride=window_stride,
+        motion_prob=motion_prob, max_pan=max_pan, pan_jitter=pan_jitter,
+        temporal_stride_max=temporal_stride_max,
     )
     val_ds = TemporalPatchDataset(
         val_records, clips, patch_size, seq_len,

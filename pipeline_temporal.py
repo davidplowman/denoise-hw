@@ -17,7 +17,7 @@ for one run to its own directory, experiments/<name>/:
 
 Stages:
   1. Float training: --loops runs of train_temporal.py with the standard
-     settings (blend output, diff 50, temporal 10, candidate 0.1 (--cand),
+     settings (blend output unless --no-blend, diff 50, temporal 10, candidate 0.1 (--cand),
      gate clamp 8, gains 32-128, 15-frame sequences, ...). --wide-low gives
      the levels below full resolution 2x --ch channels (a "w" in the run
      name).
@@ -108,6 +108,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="clamp the gates' pre-sigmoid values to +-G, for int8 (0 = "
                              "off; with --float-checkpoint, 0 keeps the model's own) "
                              "(default: %(default)s)")
+    parser.add_argument("--no-blend", action="store_true",
+                        help="train without the blended output (the net's output is the "
+                             "candidate itself; float only, as QAT and export need the blend)")
     parser.add_argument("--cand", type=float, default=0.1,
                         help="candidate loss weight (train_temporal.py --candidate-weight), "
                              "for float training and QAT (default: %(default)s)")
@@ -154,6 +157,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--loops must be at least 1")
     if args.qat_top < 1:
         parser.error("--qat-top must be at least 1")
+    if args.no_blend and (args.qat or args.convert != "none"):
+        parser.error("--no-blend is float only: QAT and conversion need the blended output")
     if args.qat and args.qat_checkpoint:
         parser.error("--qat with --qat-checkpoint: that model is already QAT-tuned")
     for name in ("float_checkpoint", "qat_checkpoint"):
@@ -201,17 +206,21 @@ class Pipeline:
     # ---- stages ----------------------------------------------------------
 
     def train(self, out: Path, extra: list[str], what: str) -> bool:
+        # the candidate only exists with the blended output
+        cand = [] if self.args.no_blend else ["--candidate-weight", str(self.args.cand)]
         cmd = [sys.executable, "train_temporal.py", "--no-pbar", "--dataset", self.args.dataset,
                "--checkpoint-out", str(out), "--lr-min", str(self.args.lr_min),
                "--lr-patience", str(self.args.lr_patience),
-               *STANDARD_TRAIN_ARGS, "--candidate-weight", str(self.args.cand), *extra, *shlex.split(self.args.train_args)]
+               *STANDARD_TRAIN_ARGS, *cand, *extra, *shlex.split(self.args.train_args)]
         return self.run(cmd, what) and out.exists()
 
     def train_float(self, loop: int) -> Path | None:
         a = self.args
         out = self.dir / f"loop{loop}" / "model.pth"
         extra = ["--ch", str(a.ch), "--scaling", a.scaling, "--encoders", *a.encoders.split(),
-                 "--blend-output", "--lr", str(a.lr), "--epochs", str(a.epochs)]
+                 "--lr", str(a.lr), "--epochs", str(a.epochs)]
+        if not a.no_blend:
+            extra += ["--blend-output"]
         if a.wide_low:
             extra += ["--wide-low"]
         if a.gate_clamp:
@@ -463,7 +472,8 @@ def main(argv: list[str] | None = None) -> int:
         name = f"{(args.qat_checkpoint or args.float_checkpoint).stem}_{time.strftime('%Y%m%d-%H%M')}"
     else:
         name = (f"{args.ch}_{args.scaling.replace(' ', '')}e{args.encoders.replace(' ', '')}"
-                f"{'w' if args.wide_low else ''}_c{args.cand:g}{f'_gc{args.gate_clamp:g}' if args.gate_clamp else ''}"
+                f"{'w' if args.wide_low else ''}{'_nb' if args.no_blend else f'_c{args.cand:g}'}"
+                f"{f'_gc{args.gate_clamp:g}' if args.gate_clamp else ''}"
                 f"_{time.strftime('%Y%m%d-%H%M')}")
     run_dir = (HERE / args.out_root / name) if not args.out_root.is_absolute() else args.out_root / name
     if run_dir.exists() and not args.force:

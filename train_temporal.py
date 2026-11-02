@@ -273,6 +273,19 @@ def main() -> None:
                               "at a multiple of this stride, per epoch (e.g. "
                               "--seq-len 10 --window-stride 5 starts at 0, 5, "
                               "10, ...); 0 = one randomly placed window per tile")
+    parser.add_argument("--motion-prob",  type=float, default=0.0,
+                         help="probability of giving a training sequence extra motion: "
+                              "temporal subsampling/reversal and a synthetic pan (see "
+                              "dataset_temporal.py); 0 disables it")
+    parser.add_argument("--max-pan",      type=float, default=0.0,
+                         help="with --motion-prob, pan speed is drawn from [0, this] raw "
+                              "pixels per frame, in a random direction")
+    parser.add_argument("--pan-jitter",   type=float, default=0.0,
+                         help="with --motion-prob, also jitter the window by up to +-this "
+                              "many raw pixels per frame (camera shake)")
+    parser.add_argument("--temporal-stride-max", type=int, default=1,
+                         help="with --motion-prob, take every k-th frame, k drawn from "
+                              "1..this (as far as the clip length allows)")
     parser.add_argument("--diff-weight",  type=float, default=0.0,
                          help="weight each pixel's L1 loss by 1 + K * |gt_t - gt_{t-1}| "
                               "(WB/gamma space), emphasising regions where the scene "
@@ -374,6 +387,10 @@ def main() -> None:
         gain_max=args.gain_max,
         window_stride=args.window_stride,
         val_seed=None if args.val_seed < 0 else args.val_seed,
+        motion_prob=args.motion_prob,
+        max_pan=args.max_pan,
+        pan_jitter=args.pan_jitter,
+        temporal_stride_max=args.temporal_stride_max,
     )
     print(f"  train: {len(train_ds)} sequences,  val: {len(val_ds)} sequences  "
           f"(seq_len={args.seq_len}, patch_size={args.patch_size})")
