@@ -16,9 +16,11 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from dataset_temporal import load_datasets, worker_init_fn
+import motion_temporal
 import qat_temporal
 from denoisenet_temporal import (
-    INPUT_TRANSFORM, DenoiseNet, check_checkpoint, depth_to_space, space_to_depth,
+    INPUT_TRANSFORM, DenoiseNet, check_checkpoint, depth_to_space, shift_packed, space_to_depth,
+    to_net,
 )
 
 
@@ -169,6 +171,8 @@ def _run_sequence(
     temporal_weight: float = 0.0, temporal_start: int = 1, flicker_scale: int = 4,
     candidate_weight: float = 0.0, stats: dict | None = None,
     diff_blur: int = 1, diff_dilate: int = 1,
+    motion_cfg: motion_temporal.MotionConfig | None = None, motion_comp_loss: bool = True,
+    motion_drop_prob: float = 0.0,
 ) -> torch.Tensor:
     """Run BPTT over one batch of T-frame sequences, returning the mean per-frame loss.
 
@@ -203,10 +207,24 @@ def _run_sequence(
     by alpha, so without this s is barely trained where alpha is low and can
     go wildly wrong there -- which in turn teaches alpha to stay low.
 
+    With motion_cfg (enabled), each frame's global motion is estimated as the
+    host does (motion_temporal.py: the noisy frame against the previous
+    output, per sequence) and given to the model, which shifts prev by it
+    (and builds its shifted candidates around it). With motion_comp_loss,
+    the GT-difference weighting and the consistency term then compare each
+    frame with the previous GT and output shifted by that same motion, so
+    that what the compensation explains doesn't count as change. With
+    motion_drop_prob, each sequence instead goes uncompensated (its motion
+    is 0 throughout, in the model and the loss) with that probability, as
+    if the host's estimate failed on every frame (motion beyond the range,
+    or a scene without detail), so the network still learns to cope.
+
     With stats (a dict), adds this batch's mean per-frame loss of the output
     ("out") and, for blend_output models, of the candidate ("cand") to it --
     both the per-frame loss with the same diff weighting but without the
-    consistency term or candidate_weight, so the two can be compared.
+    consistency term or candidate_weight, so the two can be compared --
+    and, with shifted candidates, the mean blend weight on the off-centre
+    ones ("boff").
     """
     wl = batch["white_level"].float().to(device).view(-1, 1, 1, 1)
     noisy_seq = batch["noisy"].to(device)  # (B, T, H, W)
@@ -217,13 +235,31 @@ def _run_sequence(
     prev_output = state = None
     pred_wb_prev = gt_wb_prev = None
     total_loss = 0.0
-    out_loss = cand_loss = 0.0
+    out_loss = cand_loss = boff = 0.0
+    keep = None  # per sequence: whether its motion is compensated
+    if motion_drop_prob > 0:
+        keep = (torch.rand(noisy_seq.shape[0], device=device) >= motion_drop_prob).long()
     for t in range(T):
         x_t  = _pack_frame(noisy_seq[:, t], wl)
         gt_t = _pack_frame(gt_seq[:, t], wl)
-        pred, state, aux = model(x_t, prev_output, state, return_aux=True)
+        motion = None
+        if motion_cfg is not None and motion_cfg.enabled and prev_output is not None:
+            motion = motion_temporal.estimate_motion(to_net(x_t), to_net(prev_output.detach()),
+                                                     motion_cfg).shift
+            if keep is not None:
+                motion = motion * keep[:, None]
+        if motion is None:
+            pred, state, aux = model(x_t, prev_output, state, return_aux=True)
+        elif isinstance(model, DenoiseNet):
+            pred, state, aux = model(x_t, prev_output, state, return_aux=True, motion=motion)
+        else:
+            # a QAT model has no shifted candidates: just shift prev
+            pred, state, aux = model(x_t, shift_packed(prev_output, motion), state, return_aux=True)
         pred_wb = _to_wb(pred, cg)
         gt_wb   = _to_wb(gt_t, cg)
+        if motion is not None and motion_comp_loss:
+            gt_wb_prev = shift_packed(gt_wb_prev, motion)
+            pred_wb_prev = shift_packed(pred_wb_prev, motion)
         weight = None
         if diff_weight > 0 and gt_wb_prev is not None:
             weight = 1.0 + diff_weight * _change_map((gt_wb - gt_wb_prev).abs(),
@@ -235,6 +271,8 @@ def _run_sequence(
             frame_cand = _loss(_to_wb(aux["candidate"], cg), gt_wb, weight)
             total_loss = total_loss + candidate_weight * frame_cand
             cand_loss = cand_loss + frame_cand.detach()
+        if "beta" in aux:
+            boff = boff + (1.0 - aux["beta"][:, aux["beta"].shape[1] // 2]).mean().detach()
         if temporal_weight > 0 and t >= temporal_start:
             # pred_wb_prev is not detached: gradients reach both frames.
             tc = (_smooth(pred_wb - pred_wb_prev, flicker_scale)
@@ -247,6 +285,9 @@ def _run_sequence(
         stats["out"] = stats.get("out", 0.0) + float(out_loss) / T
         if "candidate" in aux:
             stats["cand"] = stats.get("cand", 0.0) + float(cand_loss) / T
+        if "beta" in aux:
+            # mean over the frames that have a previous one
+            stats["boff"] = stats.get("boff", 0.0) + float(boff) / (T - 1)
     return total_loss / T
 
 
@@ -310,6 +351,22 @@ def main() -> None:
                          help="with --blend-output, also apply this weight times the loss "
                               "to the unblended candidate, so it stays sane where alpha "
                               "is low; 0 disables it")
+    parser.add_argument("--motion-range", type=int,   default=0, metavar="R",
+                         help="estimate each frame's global motion as the host does, up to "
+                              "R raw pixels on both axes (even; the host's "
+                              "motion_range_x/y), and shift prev by it; 0 disables it")
+    parser.add_argument("--motion-threshold", type=float, default=0.1,
+                         help="with --motion-range, the confidence below which an estimate "
+                              "isn't used (the host's motion_threshold)")
+    parser.add_argument("--no-motion-comp-loss", dest="motion_comp_loss", action="store_false",
+                         help="with --motion-range, compare frames with the unshifted previous "
+                              "GT/output in --diff-weight and --temporal-weight (by default "
+                              "they're shifted by the same motion)")
+    parser.add_argument("--motion-drop-prob", type=float, default=0.0, metavar="P",
+                         help="with --motion-range, leave each training sequence "
+                              "uncompensated with probability P, as if the host's estimate "
+                              "failed throughout, so the network still learns to cope with "
+                              "a misaligned prev (validation is always compensated)")
     parser.add_argument("--ema",          type=float, default=0.95,
                          help="decay of an exponential moving average of the weights; "
                               "the EMA model is the one validated and saved (0 disables it)")
@@ -356,6 +413,17 @@ def main() -> None:
                               "float model")
     parser.add_argument("--no-feed-image", dest="feed_image", action="store_false", default=None,
                          help="don't feed the previous output back in as input")
+    parser.add_argument("--shift-step",   type=int,   default=None, metavar="D",
+                         help="blend among shifted candidates of prev, spaced D Bayer-plane "
+                              "pixels (2D raw) apart (see DenoiseNet); 0 = off "
+                              "(needs --blend-output)")
+    parser.add_argument("--beta-init",    type=float, default=8.0, metavar="B",
+                         help="with --shift-step, a new beta head's initial bias on the "
+                              "centre candidate (the others' are 0): 8 starts on the centre "
+                              "alone, ~3 with about 30%% on the others (default: %(default)s)")
+    parser.add_argument("--shift-grid",   type=int,   default=None, metavar="N",
+                         help="with --shift-step, an N x N grid of candidates (odd; "
+                              "default 3)")
     args = parser.parse_args()
     if not 0 <= args.ema < 1:
         parser.error("--ema must be in [0, 1)")
@@ -370,6 +438,16 @@ def main() -> None:
             parser.error(f"--{name.replace('_', '-')} must be an odd number >= 1")
     if args.scaling is not None:
         args.scaling = [int(v) for v in args.scaling.split()]
+    try:
+        motion_cfg = motion_temporal.MotionConfig(range_x=args.motion_range,
+                                                  range_y=args.motion_range,
+                                                  threshold=args.motion_threshold)
+    except ValueError as e:
+        parser.error(f"--motion-range/--motion-threshold: {e}")
+    if not 0.0 <= args.motion_drop_prob <= 1.0:
+        parser.error("--motion-drop-prob must be between 0 and 1")
+    if args.motion_drop_prob and not motion_cfg.enabled:
+        parser.error("--motion-drop-prob needs --motion-range")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}")
@@ -428,13 +506,21 @@ def main() -> None:
             state_dict = ckpt
     for key, default in (("blend_output", False), ("state_ch", 0),
                          ("state_gated", False), ("feed_image", True), ("gate_clamp", None),
-                         ("wide_low", False)):
+                         ("wide_low", False), ("shift_step", 0), ("shift_grid", 3)):
         if getattr(args, key) is None:
             setattr(args, key, ckpt_cfg.get(key, default))
     if args.state_ch < 0:
         parser.error("--state-ch must be non-negative")
     if args.qat and not args.resume:
         parser.error("--qat fine-tunes a trained model: give --resume")
+    if args.shift_step < 0:
+        parser.error("--shift-step must be non-negative")
+    if args.shift_step and not args.blend_output:
+        parser.error("--shift-step needs --blend-output")
+    if args.shift_step and (args.shift_grid < 3 or args.shift_grid % 2 == 0):
+        parser.error("--shift-grid must be odd and at least 3")
+    if args.shift_step and args.qat:
+        parser.error("QAT doesn't support --shift-step yet")
     if args.state_gated and not args.state_ch:
         parser.error("--state-gated needs --state-ch > 0")
     if not args.feed_image and args.blend_output:
@@ -452,14 +538,16 @@ def main() -> None:
         return DenoiseNet(ch=args.ch, scaling_factors=args.scaling, num_encoders=args.encoders,
                           state_ch=args.state_ch, feed_image=args.feed_image,
                           state_gated=args.state_gated, blend_output=args.blend_output,
-                          gate_clamp=args.gate_clamp, wide_low=args.wide_low).to(device)
+                          gate_clamp=args.gate_clamp, wide_low=args.wide_low,
+                          shift_step=args.shift_step, shift_grid=args.shift_grid,
+                          beta_centre_bias=args.beta_init).to(device)
 
     model = make_model()
     if state_dict is not None:
         # non-strict, so a checkpoint without the new heads (e.g. the alpha
         # head) can be fine-tuned; anything else not matching is an error
         result = model.load_state_dict(state_dict, strict=False)
-        new_heads = ("alpha.", "state_c.", "state_z.")
+        new_heads = ("alpha.", "beta.", "state_c.", "state_z.")
         bad = result.unexpected_keys + [k for k in result.missing_keys if not k.startswith(new_heads)]
         if bad:
             raise RuntimeError(f"checkpoint {args.resume} doesn't match the model: {bad}")
@@ -472,6 +560,14 @@ def main() -> None:
     print(f"Blend output: {args.blend_output}  Feed image: {args.feed_image}  "
           f"State channels: {args.state_ch}" + ("  (gated)" if args.state_gated else "")
           + f"  Wide low-res levels: {args.wide_low}")
+    print(f"Global motion: " + (f"up to {args.motion_range} raw px, threshold "
+                                 f"{args.motion_threshold}, compensated loss "
+                                 f"{args.motion_comp_loss}, dropped for "
+                                 f"{100 * args.motion_drop_prob:g}% of training sequences"
+                                 if motion_cfg.enabled else "off")
+          + "  Shifted candidates: " + (f"{args.shift_grid}x{args.shift_grid}, step "
+                                        f"{args.shift_step} plane px ({2 * args.shift_step} raw)"
+                                        if args.shift_step else "off"))
     print(f"Gain min: {args.gain_min} max: {args.gain_max}")
     print(f"GT-difference loss weight: {args.diff_weight}  "
           f"(blur {args.diff_blur}, dilate {args.diff_dilate})")
@@ -538,7 +634,9 @@ def main() -> None:
             loss = _run_sequence(model, batch, device, args.diff_weight,
                                  args.temporal_weight, args.temporal_start, args.flicker_scale,
                                  args.candidate_weight,
-                                 diff_blur=args.diff_blur, diff_dilate=args.diff_dilate)
+                                 diff_blur=args.diff_blur, diff_dilate=args.diff_dilate,
+                                 motion_cfg=motion_cfg, motion_comp_loss=args.motion_comp_loss,
+                                 motion_drop_prob=args.motion_drop_prob)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
@@ -589,7 +687,8 @@ def main() -> None:
                 val_loss += _run_sequence(eval_model, batch, device, args.diff_weight,
                                             args.temporal_weight, args.temporal_start, args.flicker_scale,
                                             stats=val_stats, diff_blur=args.diff_blur,
-                                            diff_dilate=args.diff_dilate).item()
+                                            diff_dilate=args.diff_dilate, motion_cfg=motion_cfg,
+                                            motion_comp_loss=args.motion_comp_loss).item()
         val_loss /= len(val_loader)
         # per-frame losses of the output and (blend models) the candidate
         val_parts = "".join(f"  {k} {v / len(val_loader):.3f}" for k, v in val_stats.items()) \
@@ -611,6 +710,10 @@ def main() -> None:
                  "blend_output": model.blend_output, "state_ch": model.state_ch,
                  "state_gated": model.state_gated, "feed_image": model.feed_image,
                  "gate_clamp": model.gate_clamp, "wide_low": model.wide_low,
+                 "shift_step": args.shift_step, "shift_grid": args.shift_grid,
+                 "motion_range": args.motion_range, "motion_threshold": args.motion_threshold,
+                 "motion_comp_loss": args.motion_comp_loss,
+                 "motion_drop_prob": args.motion_drop_prob,
                  "input_transform": INPUT_TRANSFORM,
                  # a QAT model's float weights, plus its QAT state
                  **(eval_model.checkpoint_entries() if args.qat else {})},

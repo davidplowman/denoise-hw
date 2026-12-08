@@ -53,6 +53,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+import motion_temporal
 import synthetic_noise
 from convert import (
     _dequantize_from_tensor, _override_output_scale, _quantize_for_tensor,
@@ -104,6 +105,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--summary-json", type=Path, default=None, metavar="PATH",
                         help="with --verify, also write its closed-loop mean PSNRs (linear, "
                              "packed space) to this JSON file")
+    parser.add_argument("--verify-motion-range", type=int, default=0, metavar="R",
+                        help="with --verify, compensate global motion up to R raw pixels on "
+                             "both axes, as the host's motion_range_x/y; both sides "
+                             "estimate and shift their own prev (default: %(default)s, off)")
+    parser.add_argument("--verify-motion-threshold", type=float, default=0.1, metavar="T",
+                        help="with --verify-motion-range, the host's motion_threshold "
+                             "(default: %(default)s)")
     parser.add_argument("--verify-frames", type=int, default=30,
                         help="Frames to run for --verify (default: %(default)s).")
     parser.add_argument("--output-dir", type=Path, default=Path("lite"),
@@ -330,6 +338,10 @@ def verify(model: DenoiseNet | qat_temporal.QATTemporalNet, tflite_path: Path, q
     core = model.core_nchw if isinstance(model, qat_temporal.QATTemporalNet) else model.core
     tol_rel = 0.05 if quantize == "int8" else 1e-4  # as convert.py's _report_diff
 
+    motion_cfg = motion_temporal.MotionConfig(
+        range_x=args.verify_motion_range, range_y=args.verify_motion_range,
+        threshold=args.verify_motion_threshold)
+    motion_differs = 0  # frames where the two sides' estimates differ
     prev_pt = prev_lt = None
     max_dr = max_da = peak_r = peak_a = 0.0
     psnr_pt, psnr_lt, gaps = [], [], []
@@ -338,6 +350,15 @@ def verify(model: DenoiseNet | qat_temporal.QATTemporalNet, tflite_path: Path, q
                           args.verify_frames, args.seed, width, height)
     for t, (x, gt) in enumerate(frames):
         x_np, gt_np = to_net(x)[0].numpy(), gt[0].numpy()
+        if motion_cfg.enabled and t > 0:
+            # each side estimates against, and shifts, its own previous result
+            shift_pt = motion_temporal.estimate_motion(to_net(x), to_net(prev_pt), motion_cfg).shift
+            prev_pt = motion_temporal.shift_packed(prev_pt, shift_pt)
+            prev_t = torch.from_numpy(prev_lt)[None]
+            shift_lt = motion_temporal.estimate_motion(torch.from_numpy(x_np)[None], prev_t,
+                                                       motion_cfg).shift
+            prev_lt = motion_temporal.shift_packed(prev_t, shift_lt)[0].numpy()
+            motion_differs += int(not torch.equal(shift_pt, shift_lt))
         prev_in = to_net(prev_pt) if prev_pt is not None else torch.zeros_like(x)
 
         # single step, on PyTorch's own (x, prev)
@@ -371,6 +392,9 @@ def verify(model: DenoiseNet | qat_temporal.QATTemporalNet, tflite_path: Path, q
 
     print(f"  mean PSNR: torch {np.mean(psnr_pt):.3f} dB, lite {np.mean(psnr_lt):.3f} dB "
           f"({np.mean(psnr_lt) - np.mean(psnr_pt):+.3f} dB)")
+    if motion_cfg.enabled:
+        print(f"  motion compensated up to {motion_cfg.range_x} raw px: the two sides' "
+              f"estimates differed on {motion_differs} of {len(gaps) - 1} frames")
     n = max(1, len(gaps) // 3)
     print(f"  mean |diff|: first third {np.mean(gaps[:n]):.3g}, last third {np.mean(gaps[-n:]):.3g} "
           "(growing would mean drift)")
@@ -398,6 +422,8 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(f"error: checkpoint not found: {args.pth_file}")
 
     model = _load_model(str(args.pth_file))
+    if model.shift_step:
+        sys.exit("error: shifted candidates (shift_step) can't be converted yet")
     if model.state_ch or not model.feed_image or not model.blend_output:
         sys.exit("error: only feed_image + blend_output models without hidden state are "
                  f"supported (this one: feed_image={model.feed_image}, "

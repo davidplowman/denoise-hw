@@ -10,7 +10,8 @@ else, including the residual skip connection (which uses only the current
 frame), is unchanged.
 
 Optional extras (see DenoiseNet): blending the output with the previous one
-through a learned per-pixel factor, learned hidden state channels carried
+through a learned per-pixel factor (optionally choosing, per pixel, among
+shifted copies of the previous output), learned hidden state channels carried
 from frame to frame (optionally with a gated update), and not feeding the
 previous output back in at all.
 
@@ -80,6 +81,27 @@ def space_to_depth(x: torch.Tensor, r: int) -> torch.Tensor:
 def depth_to_space(x: torch.Tensor, r: int) -> torch.Tensor:
     """Inverse of space_to_depth: (B, C*r*r, H, W) -> (B, C, H*r, W*r)."""
     return F.pixel_shuffle(x, r)
+
+
+def shift_packed(packed: torch.Tensor, shift) -> torch.Tensor:
+    """Shift a packed (B, 16, h, w) tensor by (dy, dx) Bayer-plane pixels (2
+    raw pixels each, so the Bayer phase is kept and it's an exact copy),
+    each plane position (P, Q) reading from (P - dy, Q - dx) clamped to the
+    frame, as the host's buildShiftMap and shiftedPrev. shift is a (dy, dx)
+    pair for the whole batch or a (B, 2) integer tensor, one per batch
+    element. Differentiable with respect to packed."""
+    if not torch.is_tensor(shift):
+        if shift[0] == 0 and shift[1] == 0:
+            return packed
+        shift = torch.tensor(shift, device=packed.device).expand(packed.shape[0], 2)
+    planes = depth_to_space(packed, 2)                  # (B, 4, Hp, Wp)
+    b, c, hp, wp = planes.shape
+    shift = shift.to(device=packed.device, dtype=torch.long)
+    iy = (torch.arange(hp, device=packed.device)[None, :] - shift[:, :1]).clamp(0, hp - 1)
+    ix = (torch.arange(wp, device=packed.device)[None, :] - shift[:, 1:]).clamp(0, wp - 1)
+    planes = planes.gather(2, iy[:, None, :, None].expand(b, c, hp, wp))
+    planes = planes.gather(3, ix[:, None, None, :].expand(b, c, hp, wp))
+    return space_to_depth(planes, 2)
 
 
 def _replicate_pad1(x: torch.Tensor) -> torch.Tensor:
@@ -210,9 +232,30 @@ class DenoiseNet(nn.Module):
              [0, 1]. c, z and alpha all come from 1x1 heads on the final
              decoder features; the blends happen outside the deep path.
 
+    Global motion: forward() can be given a (B, 2) motion, in Bayer-plane
+    pixels (2 raw pixels; see motion_temporal.py), the host's estimate of
+    how far the content moved since the previous frame. prev is then shifted
+    by it (see shift_packed) before anything else, network input included,
+    exactly as the host shifts the state it feeds back.
+
+    Shifted candidates (shift_step d > 0, blend_output only): the blend
+    chooses, per network pixel, among K = shift_grid^2 copies of prev, P_k,
+    shifted by the global motion plus each offset (oy, ox) in
+    {-r..r}^2 * d (r = shift_grid // 2), each clamped once at the frame
+    edge as the host does:
+
+      out = alpha * s + (1 - alpha) * sum_k beta_k * P_k
+
+    with beta = softmax of K logits from a 1x1 head, shared across the 16
+    channels like alpha. The network's own prev input is the centre
+    candidate (offset 0). The beta head starts with zero weights and a
+    bias of beta_centre_bias on the centre: by default large, so a model
+    fine-tuned from one without it starts out doing just what that one did
+    (beta_centre_bias only matters for a new beta head).
+
     The defaults (state_ch=0, feed_image=True, state_gated=False,
-    blend_output=False) reproduce the original 32-input-channel model, so
-    its checkpoints still load.
+    blend_output=False, shift_step=0) reproduce the original
+    32-input-channel model, so its checkpoints still load.
 
     scaling_factors controls subsampling between encoder levels: each entry
     is the stride between one encoder level and the next (N = downsample ×N
@@ -243,6 +286,9 @@ class DenoiseNet(nn.Module):
         blend_output: bool = False,
         gate_clamp: float | None = None,
         wide_low: bool = False,
+        shift_step: int = 0,
+        shift_grid: int = 3,
+        beta_centre_bias: float = 8.0,
     ) -> None:
         super().__init__()
         nf = ch if ch is not None else self._BASE_CH
@@ -252,6 +298,10 @@ class DenoiseNet(nn.Module):
             "num_encoders must have one more entry than scaling_factors (the bottleneck level)"
         assert state_ch >= 0, "state_ch must be non-negative"
         assert not state_gated or state_ch > 0, "state_gated needs state_ch > 0"
+        assert shift_step >= 0, "shift_step must be non-negative"
+        assert not shift_step or blend_output, "shift_step needs blend_output"
+        assert not shift_step or (shift_grid % 2 == 1 and shift_grid > 1), \
+            "shift_grid must be odd and at least 3"
         self.ch = nf
         self.scaling_factors = sf
         self.num_encoders = num_encoders
@@ -261,6 +311,12 @@ class DenoiseNet(nn.Module):
         self.blend_output = blend_output
         self.gate_clamp = gate_clamp
         self.wide_low = wide_low
+        self.shift_step = shift_step
+        self.shift_grid = shift_grid if shift_step else 1
+        r = self.shift_grid // 2
+        # candidate offsets (dy, dx) in plane pixels, row-major; the centre is K // 2
+        self.shift_offsets = [(dy * shift_step, dx * shift_step)
+                              for dy in range(-r, r + 1) for dx in range(-r, r + 1)]
         self.in_ch = 16 + (16 if feed_image else 0) + state_ch
 
         # channels per encoder level: 2*nf below full resolution with wide_low
@@ -295,6 +351,16 @@ class DenoiseNet(nn.Module):
         if blend_output:
             self.alpha = nn.Conv2d(nf, 1, 1)
             nn.init.zeros_(self.alpha.bias)  # alpha starts around 0.5
+        if shift_step:
+            k = len(self.shift_offsets)
+            self.beta = nn.Conv2d(nf, k, 1)
+            # start favouring the centre candidate: with the default bias,
+            # alone (off-centre weights ~3e-4 each); a smaller one starts
+            # partly on the others, so their usefulness is easier to learn
+            nn.init.zeros_(self.beta.weight)
+            nn.init.zeros_(self.beta.bias)
+            with torch.no_grad():
+                self.beta.bias[k // 2] = beta_centre_bias
         if state_ch:
             self.state_c = nn.Conv2d(nf, state_ch, 1)
         if state_gated:
@@ -333,15 +399,20 @@ class DenoiseNet(nn.Module):
         prev: torch.Tensor | None = None,
         h: torch.Tensor | None = None,
         return_aux: bool = False,
+        motion: torch.Tensor | None = None,
     ):
-        """See the class docstring. With return_aux, also returns a dict of
-        the intermediate maps ("alpha", "z") the model computed, for display,
-        and (with blend_output) the unblended "candidate" s (linear, as out),
-        for its loss."""
+        """See the class docstring. motion is the (B, 2) global motion in
+        plane pixels, or None for none. With return_aux, also returns a dict
+        of the intermediate maps ("alpha", "beta", "z") the model computed,
+        for display, and (with blend_output) the unblended "candidate" s
+        (linear, as out), for its loss."""
         if self.state_ch and h is None:
             h = x.new_zeros(x.shape[0], self.state_ch, *x.shape[2:])
         x = to_net(x)
-        prev = to_net(prev) if prev is not None else None
+        cands = None
+        if prev is not None:
+            cands = [to_net(c) for c in self.prev_candidates(prev, motion)]
+            prev = cands[len(cands) // 2]
         parts = [x]
         if self.feed_image:
             parts.append(prev if prev is not None else torch.zeros_like(x))
@@ -357,6 +428,10 @@ class DenoiseNet(nn.Module):
             aux["candidate"] = from_net(out)
         if self.blend_output and prev is not None:
             alpha = torch.sigmoid(self.alpha(feat))
+            if self.shift_step:
+                beta = torch.softmax(self.beta(feat), dim=1)
+                prev = sum(beta[:, k:k + 1] * c for k, c in enumerate(cands))
+                aux["beta"] = beta
             out = prev + alpha * (out - prev)
             aux["alpha"] = alpha
         out = from_net(out)
@@ -372,6 +447,16 @@ class DenoiseNet(nn.Module):
         if return_aux:
             return out, h_new, aux
         return out, h_new
+
+    def prev_candidates(self, prev: torch.Tensor,
+                        motion: torch.Tensor | None = None) -> list[torch.Tensor]:
+        """The K shifted copies of prev the blend chooses among (just one,
+        prev shifted by motion, without shifted candidates): prev shifted by
+        motion + each of shift_offsets, each clamped once at the frame edge,
+        as the host. The centre one (index K // 2) is the network's input."""
+        if motion is None:
+            return [shift_packed(prev, o) for o in self.shift_offsets]
+        return [shift_packed(prev, motion + motion.new_tensor(o)) for o in self.shift_offsets]
 
     def core(self, x: torch.Tensor, prev: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The exportable part of a feed_image + blend_output model (no

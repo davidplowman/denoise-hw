@@ -38,6 +38,8 @@ def check_model(model: DenoiseNet) -> None:
             "QAT needs a feed_image + blend_output model without hidden state "
             f"(this one: feed_image={model.feed_image}, blend_output={model.blend_output}, "
             f"state_ch={model.state_ch})")
+    if model.shift_step:
+        raise ValueError("QAT and conversion don't support shifted candidates (shift_step) yet")
 
 
 def _fixed_spec(scale: float, zero_point: int):

@@ -38,6 +38,10 @@ as the frame allows for the whole run (--frames limits the run length, and so
 allows larger windows or speeds). With --change-threshold, the summary then
 also reports the flicker and mean alpha over just the changed regions.
 
+With --motion-range, the previous output is shifted by the global motion
+the host estimates (motion_temporal.py, as denoise_bstm.cpp) before it's fed
+back, and each frame's estimate is printed and summarised.
+
 For models with a blended output or hidden state, --save-alpha and
 --save-state write the per-frame alpha and state maps as greyscale PNGs
 (0..1 -> 0..255, nearest-upscaled to full resolution), and print their means.
@@ -55,9 +59,11 @@ import torch
 from skimage.metrics import peak_signal_noise_ratio as psnr
 from skimage.metrics import structural_similarity as ssim
 
+import motion_temporal
 import synthetic_noise
 from dataset_temporal import frame_paths
-from denoisenet_temporal import DenoiseNet, check_checkpoint, depth_to_space, space_to_depth
+from denoisenet_temporal import (DenoiseNet, check_checkpoint, depth_to_space, space_to_depth,
+                                 to_net)
 from dng import DNG
 from network import DenoiseNet as StillDenoiseNet
 from train_temporal import _smooth, _to_wb
@@ -125,7 +131,7 @@ def _load_model(checkpoint: str, model_cls: type = DenoiseNet) -> torch.nn.Modul
         extra = {}
         if model_cls is DenoiseNet:
             extra = {k: ckpt[k] for k in ("state_ch", "feed_image", "state_gated", "blend_output",
-                                          "gate_clamp", "wide_low")
+                                          "gate_clamp", "wide_low", "shift_step", "shift_grid")
                      if k in ckpt}
         model = model_cls(ch=ckpt.get("ch"), scaling_factors=ckpt.get("scaling_factors"),
                            num_encoders=ckpt.get("num_encoders"), **extra)
@@ -202,13 +208,27 @@ def main() -> None:
                          help="with --change-threshold, write <N>_mask.png for each frame")
     parser.add_argument("--save-alpha", action="store_true",
                          help="with a blended-output model, write <N>_alpha.png for each frame")
+    parser.add_argument("--save-beta", action="store_true",
+                         help="with shifted candidates, write <N>_beta.png for each frame: "
+                              "the blend weight on the off-centre candidates")
     parser.add_argument("--summary-json", type=Path, default=None, metavar="PATH",
                          help="also write the end-of-run means (per output: PSNR, SSIM, "
                               "changed-region PSNR, flicker), and frame 0's PSNR, to this "
                               "JSON file")
+    parser.add_argument("--motion-range", default="0", metavar="R|RX,RY",
+                         help="compensate global motion up to this many raw pixels "
+                              "(even; one value for both axes, or x,y), as the host's "
+                              "motion_range_x/y (default: %(default)s, off)")
+    parser.add_argument("--motion-threshold", type=float, default=0.1, metavar="T",
+                         help="with --motion-range, the confidence below which an "
+                              "estimate isn't used (default: %(default)s)")
     parser.add_argument("--save-state", action="store_true",
                          help="with a hidden-state model, write <N>_state<C>.png for each "
                               "frame and state channel (and print the gate's mean if gated)")
+    parser.add_argument("--replay", type=Path, default=None, metavar="DIR",
+                        help="don't run the model: score the outputs saved in DIR/<N>.npz "
+                             "(pred, the linear packed output, and alpha) by hailo_eval.py, "
+                             "made from the same clip, --gain and --seed")
     args = parser.parse_args()
     if args.flicker_scale != 1 and (args.flicker_scale < 2 or args.flicker_scale % 2):
         parser.error("--flicker-scale must be 1 or an even number")
@@ -223,6 +243,14 @@ def main() -> None:
         if len(pan) != 2 or pan[0] % 2 or pan[1] % 2:
             parser.error("--pan must be DX,DY, two even integers")
     k = args.flicker_scale
+    try:
+        ranges = [int(v) for v in args.motion_range.split(",")]
+        if len(ranges) == 1:
+            ranges *= 2
+        motion_cfg = motion_temporal.MotionConfig(range_x=ranges[0], range_y=ranges[1],
+                                                  threshold=args.motion_threshold)
+    except ValueError as e:
+        parser.error(f"--motion-range: {e}")
 
     clip_dir = Path(args.dataset) / args.clip
     out = Path(args.output)
@@ -246,16 +274,26 @@ def main() -> None:
         print(f"Pan:    {pan[0]}, {pan[1]} raw px/frame, "
               f"{wy.stop - wy.start}x{wx.stop - wx.start} window")
     print(f"Output: {out}")
+    if motion_cfg.enabled:
+        print(f"Motion: compensated up to {motion_cfg.range_x}x{motion_cfg.range_y} raw px, "
+              f"threshold {motion_cfg.threshold}")
 
     model = _load_model(args.checkpoint)
     print(f"Model: ch={model.ch}  scaling={model.scaling_factors}  encoders={model.num_encoders}  "
           f"blend={model.blend_output}  feed_image={model.feed_image}  "
           f"state_ch={model.state_ch}{' (gated)' if model.state_gated else ''}")
+    if model.shift_step:
+        print(f"Shifted candidates: {model.shift_grid}x{model.shift_grid}, step "
+              f"{model.shift_step} plane px ({2 * model.shift_step} raw)")
+        if not motion_cfg.enabled:
+            print("  (no --motion-range: candidates around the unshifted prev)")
+    is_qat = False
     ckpt = torch.load(args.checkpoint, map_location="cpu")
     if isinstance(ckpt, dict) and ckpt.get("qat"):
         import qat_temporal  # imported lazily: it pulls in the conversion tools
 
         model = qat_temporal.load_qat_net(model, ckpt)
+        is_qat = True
         print("QAT checkpoint: running with simulated int8, as exported")
 
     still_model = None
@@ -281,6 +319,9 @@ def main() -> None:
     # the changed regions (at flicker resolution) of all frames
     changed_flicker: dict[str, list[float]] = {}
     changed_alpha = [0.0, 0]  # [alpha sum, count] over the changed regions
+    beta_off = [0.0, 0]  # [off-centre beta sum, count], all pixels (shifted candidates)
+    changed_beta_off = [0.0, 0]  # the same over the changed regions
+    motions: list[tuple[list[int], list[int]]] = []  # per frame (shift, reason), (y, x)
 
     def score(name: str, ref_name: str, ref_rgb: np.ndarray, rgb: np.ndarray,
               mask: np.ndarray | None, flick: float | None) -> None:
@@ -332,14 +373,50 @@ def main() -> None:
         x = _pack(noisy_bayer, gt_dng.white_level)
         if args.still_int8 and still_int8 is None:
             still_int8 = _quantize_still(still_model, x, dng_paths, args, defects)
-        with torch.no_grad():
-            pred, state, aux = model(x, prev_output, state, return_aux=True)
+        motion = None
+        if args.replay is not None:
+            saved = np.load(args.replay / f"{num}.npz")
+            if not np.isclose(float(saved["x_sum"]), float(x.double().sum()), rtol=1e-9, atol=0):
+                raise SystemExit(f"error: {args.replay / f'{num}.npz'} was made from a "
+                                 "different noisy frame (clip, --gain or --seed differ)")
+            pred = torch.from_numpy(saved["pred"])
+            aux = {"alpha": torch.from_numpy(saved["alpha"])} if saved["alpha"].size else {}
+            prev_output = pred
+        elif motion_cfg.enabled and prev_output is not None:
+            est = motion_temporal.estimate_motion(to_net(x), to_net(prev_output), motion_cfg)
+            shift, reason = est.shift[0].tolist(), est.reason[0].tolist()
+            motions.append((shift, reason))
+            # reported in raw pixels, as the host does
+            print(f"  frame {num}  motion " + "  ".join(
+                f"{axis} {2 * b:+d} (confidence {c:.3f}"
+                f"{'' if r == motion_temporal.OK else ', ' + motion_temporal.REASONS[r] + ': not used'})"
+                for axis, b, c, r in zip("yx", est.best[0].tolist(), est.confidence[0].tolist(),
+                                         reason)))
+            motion = est.shift
+        if args.replay is None:
+            with torch.no_grad():
+                if motion is not None and is_qat:
+                    # (QAT models have no shifted candidates: just shift prev)
+                    prev_output = motion_temporal.shift_packed(prev_output, motion)
+                    motion = None
+                pred, state, aux = (model(x, prev_output, state, return_aux=True)
+                                    if motion is None
+                                    else model(x, prev_output, state, return_aux=True,
+                                               motion=motion))
         prev_output = pred
 
         if "alpha" in aux:
             print(f"  frame {num}  mean alpha {aux['alpha'].mean().item():.4f}")
             if args.save_alpha:
                 save_map(aux["alpha"][0, 0], out / f"{num}_alpha.png")
+        if "beta" in aux:
+            # the blend weight on shifted (off-centre) candidates
+            off = 1.0 - aux["beta"][0, aux["beta"].shape[1] // 2]
+            beta_off[0] += off.sum().item()
+            beta_off[1] += off.numel()
+            print(f"  frame {num}  mean off-centre beta {off.mean().item():.4f}")
+            if args.save_beta:
+                save_map(off, out / f"{num}_beta.png")
         if "z" in aux:
             print(f"  frame {num}  mean z {aux['z'].mean().item():.4f}  "
                   f"(per channel: {' '.join(f'{v:.3f}' for v in aux['z'][0].mean(dim=(1, 2)).tolist())})")
@@ -382,6 +459,10 @@ def main() -> None:
                     a = aux["alpha"][0, 0][changed_packed]
                     changed_alpha[0] += a.sum().item()
                     changed_alpha[1] += a.numel()
+                if "beta" in aux:
+                    b = 1.0 - aux["beta"][0, aux["beta"].shape[1] // 2][changed_packed]
+                    changed_beta_off[0] += b.sum().item()
+                    changed_beta_off[1] += b.numel()
                 assert mask.shape == gt_rgb.shape[:2], \
                     f"mask {mask.shape} doesn't match RGB {gt_rgb.shape[:2]}"
                 changed_pixels[0] += int(mask.sum())
@@ -456,23 +537,51 @@ def main() -> None:
             print(f"  |pred_t - pred_t-1| {d:.5f}  flicker@{k} {f:.5f}  ({name})")
             summary.setdefault(name, {})["flicker"] = float(f)
 
+    if beta_off[1]:
+        print(f"\nMean off-centre beta {beta_off[0] / beta_off[1]:.4f}  (temporal, all pixels)")
+        summary.setdefault("temporal", {})["beta_offcentre"] = beta_off[0] / beta_off[1]
+    if changed_beta_off[1]:
+        summary.setdefault("temporal", {})["changed_beta_offcentre"] = \
+            changed_beta_off[0] / changed_beta_off[1]
+
     if changed_flicker or changed_alpha[1]:
         print(f"\nChanged regions only (threshold {args.change_threshold}):")
         if changed_alpha[1]:
             a = changed_alpha[0] / changed_alpha[1]
             print(f"  mean alpha {a:.4f}  (temporal)")
             summary.setdefault("temporal", {})["changed_alpha"] = a
+        if changed_beta_off[1]:
+            print(f"  mean off-centre beta {changed_beta_off[0] / changed_beta_off[1]:.4f}  (temporal)")
         for name, (s, n) in changed_flicker.items():
             if n:
                 print(f"  flicker@{k} {s / n:.5f}  ({name})")
                 summary.setdefault(name, {})["changed_flicker"] = s / n
+
+    motion_summary = None
+    if motions:
+        shifts = np.array([m[0] for m in motions])
+        reasons = np.array([m[1] for m in motions])
+        used = (reasons == motion_temporal.OK)
+        motion_summary = {
+            "range": [motion_cfg.range_x, motion_cfg.range_y],
+            "threshold": motion_cfg.threshold,
+            "mean_abs_shift_raw": (2 * np.abs(shifts)).mean(axis=0).tolist(),  # (y, x)
+            "used_frac": used.mean(axis=0).tolist(),
+            "rejected": {motion_temporal.REASONS[r]: (reasons == r).sum(axis=0).tolist()
+                         for r in motion_temporal.REASONS if r != motion_temporal.OK},
+        }
+        print(f"\nMotion (from the second frame, y then x): mean |shift| "
+              f"{motion_summary['mean_abs_shift_raw'][0]:.2f}, "
+              f"{motion_summary['mean_abs_shift_raw'][1]:.2f} raw px;  used "
+              f"{100 * used[:, 0].mean():.0f}%, {100 * used[:, 1].mean():.0f}%  "
+              f"(rejected: {motion_summary['rejected']})")
 
     if args.summary_json is not None:
         args.summary_json.parent.mkdir(parents=True, exist_ok=True)
         args.summary_json.write_text(json.dumps(
             {"clip": args.clip, "checkpoint": args.checkpoint, "gain": args.gain,
              "frames": len(dng_paths), "pan": list(pan) if pan else None,
-             "outputs": summary}, indent=2))
+             "motion": motion_summary, "outputs": summary}, indent=2))
 
 if __name__ == "__main__":
     main()

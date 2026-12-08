@@ -13,7 +13,8 @@ for one run to its own directory, experiments/<name>/:
     qat_loop<N>/         QAT of float loop N: model.pth, and test/<clip>/ its tests
     qat_best.pth         the selected QAT checkpoint (when there were several;
                          from --float-checkpoint, it's just qat/model.pth)
-    <name>_16x<h>x<w>_{fp32,int8}.tflite
+    <name>_16x<h>x<w>_{fp32,int8}.tflite  (h x w: the full frame, or --tile /
+                         --tile-float)
 
 Stages:
   1. Float training: --loops runs of train_temporal.py with the standard
@@ -31,6 +32,14 @@ Stages:
      quantise better.
   5. Optionally (--convert), the final model is converted to .tflite and
      verified closed-loop against PyTorch (convert_temporal.py --verify).
+
+--motion-range R turns on the host's global motion compensation
+(motion_temporal.py) throughout: in float training and QAT (prev shifted by
+the host's estimate, and a motion-compensated loss), in every test, and in
+the conversion's verification. An "_mc<R>" in the run name marks it.
+--motion-drop-prob P leaves each training sequence uncompensated with
+probability P, so the network still copes when the host's estimate fails
+(a "d<P>" after the "_mc<R>").
 
 Starting from --float-checkpoint skips stages 1-3; from --qat-checkpoint,
 stages 1-4 (it's tested, then converted).
@@ -52,6 +61,13 @@ Examples:
     # start from an existing float model: QAT, then int8 conversion
     python pipeline_temporal.py --float-checkpoint checkpoints/imx662_64_2e11_g32-128_d50_t10_b_c01.pth \\
         --qat --convert int8
+
+    # global motion compensation up to 32 raw px throughout, 512 px patches
+    # for the motion estimate, two clips held out for testing, and 80 x 80
+    # (network pixels) int8 tiles
+    python pipeline_temporal.py --qat --convert int8 --tile 80 --motion-range 32 \\
+        --train-args '--patch-size 512 --batch-size 4 --filter !office_wobble_0 !office_global_1' \\
+        --test-clips cabinet_D65_100_local_0 office_wobble_0 office_global_1
 
     # start from a QAT-tuned model: test and convert only
     python pipeline_temporal.py --qat-checkpoint checkpoints/run_64_2e11_g32-128_d50_t10_blend_c0.1_ft_gc8_qat_1.pth \\
@@ -122,6 +138,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              "(default: %(default)s)")
     parser.add_argument("--epochs", type=int, default=1000,
                         help="float training epoch limit (default: %(default)s)")
+    parser.add_argument("--motion-range", type=int, default=0, metavar="R",
+                        help="the host's global motion compensation, up to R raw pixels (even), "
+                             "in training, QAT, tests and the conversion's verification "
+                             "(default: %(default)s, off)")
+    parser.add_argument("--motion-threshold", type=float, default=0.1, metavar="T",
+                        help="with --motion-range, the confidence below which an estimate "
+                             "isn't used (default: %(default)s)")
+    parser.add_argument("--motion-drop-prob", type=float, default=0.0, metavar="P",
+                        help="with --motion-range, leave each training sequence (float and "
+                             "QAT) uncompensated with probability P (train_temporal.py "
+                             "--motion-drop-prob) (default: %(default)s)")
     parser.add_argument("--train-args", default="", metavar="ARGS",
                         help="extra arguments for every train_temporal.py run, float and QAT "
                              '(e.g. "--batch-size 32")')
@@ -137,6 +164,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     parser.add_argument("--convert", choices=["none", "fp32", "int8", "both"], default="none",
                         help="convert the final model to .tflite (default: %(default)s)")
+    parser.add_argument("--tile", type=int, default=None, metavar="N",
+                        help="convert for N x N network pixels (4N x 4N raw), as the host's "
+                             "tiles, rather than the full frame")
+    parser.add_argument("--tile-float", type=int, default=None, metavar="N",
+                        help="the same for the fp32 model alone (0: the full frame) "
+                             "(default: as --tile)")
 
     parser.add_argument("--test-clips", nargs="+", default=["cabinet_D65_100_local_0"], metavar="CLIP",
                         help="clips to test on, by folder name or a unique suffix of one "
@@ -159,6 +192,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--qat-top must be at least 1")
     if args.no_blend and (args.qat or args.convert != "none"):
         parser.error("--no-blend is float only: QAT and conversion need the blended output")
+    if args.motion_range < 0 or args.motion_range % 2:
+        parser.error("--motion-range must be even and not negative")
+    if args.motion_drop_prob and not args.motion_range:
+        parser.error("--motion-drop-prob needs --motion-range")
+    if args.tile is not None and args.tile < 1:
+        parser.error("--tile must be positive")
+    if args.tile_float is not None and args.tile_float < 0:
+        parser.error("--tile-float must not be negative")
     if args.qat and args.qat_checkpoint:
         parser.error("--qat with --qat-checkpoint: that model is already QAT-tuned")
     for name in ("float_checkpoint", "qat_checkpoint"):
@@ -211,8 +252,18 @@ class Pipeline:
         cmd = [sys.executable, "train_temporal.py", "--no-pbar", "--dataset", self.args.dataset,
                "--checkpoint-out", str(out), "--lr-min", str(self.args.lr_min),
                "--lr-patience", str(self.args.lr_patience),
-               *STANDARD_TRAIN_ARGS, *cand, *extra, *shlex.split(self.args.train_args)]
+               *STANDARD_TRAIN_ARGS, *cand, *self.motion_args("--motion-range", "--motion-threshold"),
+               *(["--motion-drop-prob", str(self.args.motion_drop_prob)]
+                 if self.args.motion_drop_prob else []),
+               *extra, *shlex.split(self.args.train_args)]
         return self.run(cmd, what) and out.exists()
+
+    def motion_args(self, range_opt: str, threshold_opt: str) -> list[str]:
+        """--motion-range/--motion-threshold, under the given option names."""
+        a = self.args
+        if not a.motion_range:
+            return []
+        return [range_opt, str(a.motion_range), threshold_opt, str(a.motion_threshold)]
 
     def train_float(self, loop: int) -> Path | None:
         a = self.args
@@ -249,7 +300,8 @@ class Pipeline:
             cmd = [sys.executable, "test_temporal.py", clip, "--dataset", a.dataset,
                    "--checkpoint", str(ckpt), "--gain", str(a.test_gain), "--seed", "0",
                    "--change-threshold", "0.05", "--save-alpha",
-                   "--output", str(out_dir / clip), "--summary-json", str(summary)]
+                   "--output", str(out_dir / clip), "--summary-json", str(summary),
+                   *self.motion_args("--motion-range", "--motion-threshold")]
             if a.still_checkpoint:
                 cmd += ["--still-checkpoint", a.still_checkpoint]
                 if still_int8:
@@ -264,7 +316,13 @@ class Pipeline:
         cmd = [sys.executable, "convert_temporal.py", str(ckpt), "--quantize", quantize,
                "--dataset", self.args.dataset, "--output-dir", str(self.dir),
                "--output-stem", self.dir.name, "--verify", "--verify-clip", self.clips[0],
-               "--verify-gain", str(self.args.test_gain), "--summary-json", str(summary)]
+               "--verify-gain", str(self.args.test_gain), "--summary-json", str(summary),
+               *self.motion_args("--verify-motion-range", "--verify-motion-threshold")]
+        tile = self.args.tile
+        if quantize == "fp32" and self.args.tile_float is not None:
+            tile = self.args.tile_float
+        if tile:
+            cmd += ["--width", str(4 * tile), "--height", str(4 * tile)]
         if not self.run(cmd, f"Conversion to {quantize} .tflite") or not summary.exists():
             return None
         return json.loads(summary.read_text())
@@ -277,6 +335,10 @@ class Pipeline:
         self.log(f"$ {shlex.join([sys.argv[0], *sys.argv[1:]])}")
         self.log(f"git: {_git_state()}")
         self.log(f"Test clips: {', '.join(self.clips)}")
+        if a.motion_range:
+            self.log(f"Global motion compensation: up to {a.motion_range} raw px, "
+                     f"threshold {a.motion_threshold}, dropped for "
+                     f"{100 * a.motion_drop_prob:g}% of training sequences")
         t_start = time.time()
 
         # stages 1-3: float model
@@ -364,7 +426,12 @@ class Pipeline:
     def write_summary(self, t_start: float) -> None:
         lines = [f"Run: {self.dir}",
                  f"Elapsed: {(time.time() - t_start) / 3600:.2f} h",
-                 f"Test clips: {', '.join(self.clips)} (gain {self.args.test_gain:g}, seed 0)", ""]
+                 f"Test clips: {', '.join(self.clips)} (gain {self.args.test_gain:g}, seed 0)"]
+        if self.args.motion_range:
+            lines += [f"Global motion compensation: up to {self.args.motion_range} raw px, "
+                      f"threshold {self.args.motion_threshold}, dropped for "
+                      f"{100 * self.args.motion_drop_prob:g}% of training sequences"]
+        lines += [""]
         lines += _report_table(self.report, self.clips, self.selected)
         if self.notes:
             lines += ["", *self.notes]
@@ -474,6 +541,8 @@ def main(argv: list[str] | None = None) -> int:
         name = (f"{args.ch}_{args.scaling.replace(' ', '')}e{args.encoders.replace(' ', '')}"
                 f"{'w' if args.wide_low else ''}{'_nb' if args.no_blend else f'_c{args.cand:g}'}"
                 f"{f'_gc{args.gate_clamp:g}' if args.gate_clamp else ''}"
+                f"{f'_mc{args.motion_range}' if args.motion_range else ''}"
+                f"{f'd{args.motion_drop_prob:g}' if args.motion_drop_prob else ''}"
                 f"_{time.strftime('%Y%m%d-%H%M')}")
     run_dir = (HERE / args.out_root / name) if not args.out_root.is_absolute() else args.out_root / name
     if run_dir.exists() and not args.force:
